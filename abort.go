@@ -5,12 +5,7 @@
 
 package dgo
 
-import (
-	"strings"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-)
+import "strings"
 
 // AbortReason is the category of a transaction abort, as reported by the Dgraph server.
 //
@@ -39,48 +34,9 @@ const (
 	// which do not categorize at all, and aborts a current server declines to categorize because no
 	// published category fits: for example a transaction already aborted by a schema change or the
 	// idle-transaction reaper, a cancelled request, or a predicate no group currently serves. The
-	// error message still explains what happened.
+	// message from Txn.AbortMessage still explains what happened.
 	AbortReasonUnknown AbortReason = "unknown"
 )
-
-// AbortedError is returned when the server aborts a transaction. It wraps ErrAborted, so
-// errors.Is(err, ErrAborted) reports true; use errors.As to read the reason:
-//
-//	var ae *dgo.AbortedError
-//	if errors.As(err, &ae) && ae.Reason == dgo.AbortReasonPredicateMove {
-//		// back off before retrying
-//	}
-//
-// Comparing with == (err == dgo.ErrAborted) does not match an AbortedError; use errors.Is.
-type AbortedError struct {
-	// Reason is the parsed abort category.
-	Reason AbortReason
-	// Message is the server's description of the abort, including any "<code>: " prefix.
-	Message string
-}
-
-func (e *AbortedError) Error() string {
-	if e.Message == "" {
-		return ErrAborted.Error()
-	}
-	return e.Message
-}
-
-// Unwrap returns ErrAborted, so that errors.Is(err, ErrAborted) holds for every abort.
-func (e *AbortedError) Unwrap() error {
-	return ErrAborted
-}
-
-// GRPCStatus reports the abort as the codes.Aborted status the server sent, so status.Code(err)
-// and status.Convert(err) see an abort rather than codes.Unknown.
-func (e *AbortedError) GRPCStatus() *status.Status {
-	return status.New(codes.Aborted, e.Error())
-}
-
-// newAbortedError builds the error returned for a server-side abort from the gRPC status message.
-func newAbortedError(msg string) *AbortedError {
-	return &AbortedError{Reason: ParseAbortReason(msg), Message: msg}
-}
 
 // ParseAbortReason returns the abort category encoded in a server abort message. Only the first
 // colon delimits the category, since several server messages contain colons in the detail that

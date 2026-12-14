@@ -7,6 +7,7 @@ package dgo_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -105,14 +106,78 @@ func TestTxnErrAborted(t *testing.T) {
 	err = txn1.Commit(ctx1)
 	require.NoError(t, err)
 	err = txn2.Commit(ctx2)
-	require.ErrorIs(t, err, dgo.ErrAborted, "2nd transaction should have aborted")
+	requireConflictAbort(t, txn2, err)
+	requireNoAbortReported(t, txn1)
+}
 
-	var ae *dgo.AbortedError
-	require.ErrorAs(t, err, &ae)
-	t.Logf("abort reason %q: %s", ae.Reason, ae.Message)
-	// A server that reports abort reasons calls this a conflict; an older one reports none.
-	require.Contains(t, []dgo.AbortReason{dgo.AbortReasonConflict, dgo.AbortReasonUnknown}, ae.Reason,
-		"unexpected abort reason for %q", ae.Message)
-	require.Contains(t, ae.Error(), dgo.ErrAborted.Error(),
-		"a conflict abort keeps the legacy sentence in its message")
+// TestTxnErrAbortedCommitNow aborts a transaction inside Mutate with CommitNow rather than in
+// Commit: the transaction reads, another one commits a write to the same edge, and then the
+// first one writes it.
+func TestTxnErrAbortedCommitNow(t *testing.T) {
+	dg, cancel := getDgraphClient()
+	defer cancel()
+
+	ctx := context.Background()
+	require.NoError(t, dg.Alter(ctx, &api.Operation{DropAll: true}))
+	require.NoError(t, dg.Alter(ctx, &api.Operation{Schema: `email: string @index(exact) .`}))
+
+	resp, err := dg.NewTxn().Mutate(ctx, &api.Mutation{
+		SetNquads: []byte(`_:user1 <email> "user1@company1.io" .`),
+		CommitNow: true,
+	})
+	require.NoError(t, err, "first mutation failed")
+	uid := resp.Uids["user1"]
+	require.NotEmpty(t, uid)
+
+	// The query gives the transaction its start timestamp.
+	loser := dg.NewTxn()
+	_, err = loser.Query(ctx, `{ q(func: eq(email, "user1@company1.io")) { uid } }`)
+	require.NoError(t, err)
+
+	winner := dg.NewTxn()
+	_, err = winner.Mutate(ctx, &api.Mutation{
+		SetNquads: []byte(`<` + uid + `> <email> "winner@company1.io" .`),
+		CommitNow: true,
+	})
+	require.NoError(t, err)
+	requireNoAbortReported(t, winner)
+
+	_, err = loser.Mutate(ctx, &api.Mutation{
+		SetNquads: []byte(`<` + uid + `> <email> "loser@company1.io" .`),
+		CommitNow: true,
+	})
+	requireConflictAbort(t, loser, err)
+
+	// The winner's write is the one that stands.
+	resp, err = dg.NewReadOnlyTxn().Query(ctx, `{ q(func: uid(`+uid+`)) { email } }`)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"q":[{"email":"winner@company1.io"}]}`, string(resp.Json))
+}
+
+// requireConflictAbort checks what a transaction reports once it has lost a write-write conflict:
+// err is dgo.ErrAborted itself, so that callers comparing with == match, and the transaction
+// gives the reason.
+func requireConflictAbort(t *testing.T, txn *dgo.Txn, err error) {
+	t.Helper()
+	require.True(t, err == dgo.ErrAborted, "want dgo.ErrAborted itself, got %T: %v", err, err)
+
+	legacy := dgo.ErrAborted.Error()
+	msg := txn.AbortMessage()
+	t.Logf("abort reason %q: %s", txn.AbortReason(), msg)
+
+	if msg == legacy {
+		// A server that predates abort reasons sends the bare sentence, and no category.
+		require.Equal(t, dgo.AbortReasonUnknown, txn.AbortReason())
+		return
+	}
+	require.True(t, strings.HasPrefix(msg, "conflict: "+legacy),
+		"a conflict abort names its category, then keeps the legacy sentence: %q", msg)
+	require.Equal(t, dgo.AbortReasonConflict, txn.AbortReason())
+}
+
+// requireNoAbortReported checks a transaction the server did not abort.
+func requireNoAbortReported(t *testing.T, txn *dgo.Txn) {
+	t.Helper()
+	require.Equal(t, dgo.AbortReasonUnknown, txn.AbortReason())
+	require.Empty(t, txn.AbortMessage())
 }

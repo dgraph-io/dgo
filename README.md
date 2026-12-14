@@ -616,20 +616,19 @@ if errors.Is(err, dgo.ErrAborted) {
 }
 ```
 
-An aborted transaction returns a `*dgo.AbortedError`, which wraps `dgo.ErrAborted`. Test for it with
-`errors.Is`; comparing with `==` does not match. Its `Reason` field says why the server aborted the
-transaction, so you can choose how to retry:
+After an abort, `txn.AbortReason()` says why the server aborted the transaction, so you can choose
+how to retry. Keep the transaction in a variable: a chained call such as
+`dgraphClient.NewTxn().Mutate(ctx, mu)` leaves no transaction to ask.
 
 ```go
-var ae *dgo.AbortedError
-if errors.As(err, &ae) {
-  switch ae.Reason {
+if errors.Is(err, dgo.ErrAborted) {
+  switch txn.AbortReason() {
   case dgo.AbortReasonPredicateMove:
     // A predicate is moving between groups. Back off, then retry with a new transaction.
   case dgo.AbortReasonConflict, dgo.AbortReasonStaleStartTs:
     // Retry with a new transaction.
   default: // dgo.AbortReasonUnknown
-    // Older server, or a cause the server does not categorize. ae.Error() has the details.
+    // Older server, or a cause the server does not categorize. txn.AbortMessage() has the details.
   }
 }
 ```
