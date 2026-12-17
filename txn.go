@@ -24,6 +24,7 @@ var (
 	// ErrReadOnly is returned when a write/update is performed on a readonly transaction
 	ErrReadOnly = errors.New("Readonly transaction cannot run mutations or be committed")
 	// ErrAborted is returned when an operation is performed on an aborted transaction.
+	// Txn.AbortReason and Txn.AbortMessage report why the server aborted it.
 	ErrAborted = errors.New("Transaction has been aborted. Please retry")
 )
 
@@ -45,6 +46,9 @@ type Txn struct {
 	mutated    bool
 	readOnly   bool
 	bestEffort bool
+
+	abortReason  AbortReason
+	abortMessage string
 
 	dg *Dgraph
 	dc api.DgraphClient
@@ -207,7 +211,7 @@ func (txn *Txn) Do(ctx context.Context, req *api.Request) (*api.Response, error)
 		// If the transaction was aborted, return the right error
 		// so the caller can handle it.
 		if s, ok := status.FromError(err); ok && s.Code() == codes.Aborted {
-			err = ErrAborted
+			err = txn.recordAbort(s.Message())
 		}
 	}
 
@@ -218,7 +222,8 @@ func (txn *Txn) Do(ctx context.Context, req *api.Request) (*api.Response, error)
 // Once Commit has been called, the lifespan of the transaction is complete.
 //
 // Errors could be returned for various reasons. Notably, ErrAborted could be
-// returned if transactions that modify the same data are being run concurrently.
+// returned if transactions that modify the same data are being run concurrently;
+// AbortReason says why the server aborted.
 // It's up to the user to decide if they wish to retry.
 // In this case, the user should create a new transaction.
 func (txn *Txn) Commit(ctx context.Context) error {
@@ -231,10 +236,37 @@ func (txn *Txn) Commit(ctx context.Context) error {
 
 	err := txn.commitOrAbort(ctx)
 	if s, ok := status.FromError(err); ok && s.Code() == codes.Aborted {
-		err = ErrAborted
+		err = txn.recordAbort(s.Message())
 	}
 
 	return err
+}
+
+// AbortReason reports why the server aborted this transaction. It is AbortReasonUnknown
+// if the transaction was not aborted, or the server reported no category. Call it on the
+// transaction whose Commit, Mutate or Do returned ErrAborted.
+func (txn *Txn) AbortReason() AbortReason {
+	if txn.abortReason == "" {
+		return AbortReasonUnknown
+	}
+	return txn.abortReason
+}
+
+// AbortMessage returns the server's full abort message, or "" if there was no abort.
+func (txn *Txn) AbortMessage() string {
+	return txn.abortMessage
+}
+
+// recordAbort notes why the server aborted the transaction and returns ErrAborted itself, so
+// that callers comparing with == keep matching. msg is the gRPC Aborted status message.
+func (txn *Txn) recordAbort(msg string) error {
+	if msg == "" {
+		// Keep AbortMessage non-empty for every abort.
+		msg = ErrAborted.Error()
+	}
+	txn.abortReason = ParseAbortReason(msg)
+	txn.abortMessage = msg
+	return ErrAborted
 }
 
 // Discard cleans up the resources associated with an uncommitted transaction

@@ -611,8 +611,25 @@ txn := dgraphClient.NewTxn()
 // Perform some queries and mutations.
 
 err := txn.Commit(ctx)
-if err == y.ErrAborted {
+if errors.Is(err, dgo.ErrAborted) {
   // Retry or handle error
+}
+```
+
+After an abort, `txn.AbortReason()` says why the server aborted the transaction, so you can choose
+how to retry. Keep the transaction in a variable: a chained call such as
+`dgraphClient.NewTxn().Mutate(ctx, mu)` leaves no transaction to ask.
+
+```go
+if errors.Is(err, dgo.ErrAborted) {
+  switch txn.AbortReason() {
+  case dgo.AbortReasonPredicateMove:
+    // A predicate is moving between groups. Back off, then retry with a new transaction.
+  case dgo.AbortReasonConflict, dgo.AbortReasonStaleStartTs:
+    // Retry with a new transaction.
+  default: // dgo.AbortReasonUnknown
+    // Older server, or a cause the server does not categorize. txn.AbortMessage() has the details.
+  }
 }
 ```
 
