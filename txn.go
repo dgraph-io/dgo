@@ -211,7 +211,7 @@ func (txn *Txn) Do(ctx context.Context, req *api.Request) (*api.Response, error)
 		// If the transaction was aborted, return the right error
 		// so the caller can handle it.
 		if s, ok := status.FromError(err); ok && s.Code() == codes.Aborted {
-			err = txn.recordAbort(s.Message())
+			err = txn.recordAbort(s)
 		}
 	}
 
@@ -236,7 +236,7 @@ func (txn *Txn) Commit(ctx context.Context) error {
 
 	err := txn.commitOrAbort(ctx)
 	if s, ok := status.FromError(err); ok && s.Code() == codes.Aborted {
-		err = txn.recordAbort(s.Message())
+		err = txn.recordAbort(s)
 	}
 
 	return err
@@ -258,13 +258,15 @@ func (txn *Txn) AbortMessage() string {
 }
 
 // recordAbort notes why the server aborted the transaction and returns ErrAborted itself, so
-// that callers comparing with == keep matching. msg is the gRPC Aborted status message.
-func (txn *Txn) recordAbort(msg string) error {
+// that callers comparing with == keep matching. s is the gRPC Aborted status. Its error detail
+// names the category when the server sent one, and the prefix on its message is the fallback.
+func (txn *Txn) recordAbort(s *status.Status) error {
+	msg := s.Message()
 	if msg == "" {
 		// Keep AbortMessage non-empty for every abort.
 		msg = ErrAborted.Error()
 	}
-	txn.abortReason = ParseAbortReason(msg)
+	txn.abortReason = abortReasonFromStatus(s)
 	txn.abortMessage = msg
 	return ErrAborted
 }

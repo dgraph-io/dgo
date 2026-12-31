@@ -620,6 +620,10 @@ After an abort, `txn.AbortReason()` says why the server aborted the transaction,
 how to retry. Keep the transaction in a variable: a chained call such as
 `dgraphClient.NewTxn().Mutate(ctx, mu)` leaves no transaction to ask.
 
+The reason comes from the structured error detail a current server attaches to the abort. Against a
+server that predates the detail it comes from the prefix on the abort message, so the same code
+works with both.
+
 ```go
 if errors.Is(err, dgo.ErrAborted) {
   switch txn.AbortReason() {
