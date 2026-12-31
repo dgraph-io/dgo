@@ -7,13 +7,24 @@ package dgo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
 )
@@ -98,9 +109,15 @@ func TestTxnAbort(t *testing.T) {
 	const legacy = "Transaction has been aborted. Please retry"
 	require.Equal(t, legacy, ErrAborted.Error())
 
+	// category is the error detail a server with structured abort reasons attaches.
+	category := func(reason string) protoadapt.MessageV1 {
+		return &errdetails.ErrorInfo{Reason: reason, Domain: abortErrorInfoDomain}
+	}
+
 	messages := []struct {
 		name    string
-		msg     string // the Aborted status message from the server
+		msg     string                 // the Aborted status message from the server
+		details []protoadapt.MessageV1 // the details on that status, if the server sent any
 		reason  AbortReason
 		wantMsg string // what AbortMessage returns, if not msg
 	}{
@@ -117,6 +134,48 @@ func TestTxnAbort(t *testing.T) {
 		{name: "category this client does not know", reason: AbortReasonUnknown,
 			msg: "predicate-unavailable: " + legacy},
 		{name: "no message", reason: AbortReasonUnknown, msg: "", wantMsg: legacy},
+
+		// A server that also sends the category as an error detail. The detail decides.
+		{name: "detail, conflict", reason: AbortReasonConflict,
+			msg:     "conflict: " + legacy + ". Another transaction committed to one of the same keys",
+			details: []protoadapt.MessageV1{category("conflict")}},
+		{name: "detail, predicate move", reason: AbortReasonPredicateMove,
+			msg:     "predicate-move: " + legacy + ". Commits on predicate name are blocked",
+			details: []protoadapt.MessageV1{category("predicate-move")}},
+		{name: "detail, stale start ts", reason: AbortReasonStaleStartTs,
+			msg:     "stale-startts: " + legacy + ". Its start timestamp is older than ...",
+			details: []protoadapt.MessageV1{category("stale-startts")}},
+		{name: "detail, message without a prefix", reason: AbortReasonStaleStartTs,
+			msg:     legacy + ". Reworded by a later server",
+			details: []protoadapt.MessageV1{category("stale-startts")}},
+		{name: "detail, message with another prefix", reason: AbortReasonConflict,
+			msg:     "predicate-move: " + legacy,
+			details: []protoadapt.MessageV1{category("conflict")}},
+		// Neither the detail nor the prefix names a category this client knows.
+		{name: "detail with a category this client does not know", reason: AbortReasonUnknown,
+			msg:     "predicate-unavailable: " + legacy,
+			details: []protoadapt.MessageV1{category("predicate-unavailable")}},
+		// A detail whose reason this client does not recognize: the prefix on the message decides.
+		{name: "detail in a spelling this client does not know, known prefix",
+			reason:  AbortReasonConflict,
+			msg:     "conflict: " + legacy + ". Another transaction committed to one of the same keys",
+			details: []protoadapt.MessageV1{category("CONFLICT")}},
+		{name: "unrecognized reason before a recognized one", reason: AbortReasonStaleStartTs,
+			msg:     "conflict: " + legacy,
+			details: []protoadapt.MessageV1{category("LATER_SPELLING"), category("stale-startts")}},
+		{name: "detail from another domain is ignored", reason: AbortReasonPredicateMove,
+			msg: "predicate-move: " + legacy,
+			details: []protoadapt.MessageV1{
+				&errdetails.ErrorInfo{Reason: "conflict", Domain: "example.com"}}},
+		{name: "detail after details of other kinds", reason: AbortReasonConflict,
+			msg: legacy,
+			details: []protoadapt.MessageV1{
+				&errdetails.RetryInfo{},
+				&errdetails.ErrorInfo{Reason: "QUOTA", Domain: "example.com"},
+				category("conflict")}},
+		{name: "details of other kinds only", reason: AbortReasonStaleStartTs,
+			msg:     "stale-startts: " + legacy,
+			details: []protoadapt.MessageV1{&errdetails.RetryInfo{}}},
 	}
 
 	// Each site builds the fake server that aborts with err, and runs a transaction into it.
@@ -154,7 +213,13 @@ func TestTxnAbort(t *testing.T) {
 	for _, site := range sites {
 		for _, m := range messages {
 			t.Run(site.name+"/"+m.name, func(t *testing.T) {
-				txn, err := site.run(t, status.Error(codes.Aborted, m.msg))
+				st := status.New(codes.Aborted, m.msg)
+				if len(m.details) > 0 {
+					var detailErr error
+					st, detailErr = st.WithDetails(m.details...)
+					require.NoError(t, detailErr)
+				}
+				txn, err := site.run(t, st.Err())
 				requireErrAborted(t, err)
 
 				wantMsg := m.wantMsg
@@ -172,6 +237,45 @@ func TestTxnAbort(t *testing.T) {
 				require.Equal(t, wantMsg, txn.AbortMessage())
 			})
 		}
+	}
+}
+
+// TestTxnAbortUnreadableDetail checks that a detail which claims to be an ErrorInfo and does not
+// decode is passed over: the prefix decides when it is the only detail, and a readable ErrorInfo
+// after it still decides.
+func TestTxnAbortUnreadableDetail(t *testing.T) {
+	const legacy = "Transaction has been aborted. Please retry"
+	unreadable := &anypb.Any{
+		TypeUrl: "type.googleapis.com/google.rpc.ErrorInfo",
+		Value:   []byte{0xff, 0xff, 0xff},
+	}
+	readable, err := anypb.New(&errdetails.ErrorInfo{Reason: "conflict", Domain: abortErrorInfoDomain})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name    string
+		msg     string
+		details []*anypb.Any
+		reason  AbortReason
+	}{
+		{name: "only detail", msg: "stale-startts: " + legacy,
+			details: []*anypb.Any{unreadable}, reason: AbortReasonStaleStartTs},
+		{name: "before a readable one", msg: "predicate-move: " + legacy,
+			details: []*anypb.Any{unreadable, readable}, reason: AbortReasonConflict},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := status.FromProto(&spb.Status{
+				Code: int32(codes.Aborted), Message: c.msg, Details: c.details})
+			require.Equal(t, c.reason, abortReasonFromStatus(st))
+
+			txn := NewDgraphClient(&fakeAlpha{commitErr: st.Err()}).NewTxn()
+			_, err := txn.Mutate(context.Background(), setName)
+			require.NoError(t, err)
+			requireErrAborted(t, txn.Commit(context.Background()))
+			require.Equal(t, c.reason, txn.AbortReason())
+			require.Equal(t, c.msg, txn.AbortMessage())
+		})
 	}
 }
 
@@ -230,4 +334,68 @@ func TestTxnNoAbort(t *testing.T) {
 		require.Equal(t, codes.Aborted, status.Code(err))
 		requireNoAbort(t, txn)
 	})
+}
+
+// TestAbortReasonsMatchServerTable checks this client's category strings against the server's.
+// testdata/abort_reasons.json is a copy of x/abort_reasons.json in dgraph-io/dgraph, which the
+// server generates from its category table. Do not edit the copy: replace it with the server's
+// file. The test then fails until every category in the file has a constant here, and the other
+// way round.
+//
+// The copy is refreshed by hand, so this test cannot notice that the server's file has moved on.
+// A later upgrade is expected to close that gap: dgraph-io/dgraph#9867 moves the reason onto
+// TxnContext in api.proto, and if it is an enum there, these values come from generated code.
+func TestAbortReasonsMatchServerTable(t *testing.T) {
+	raw, err := os.ReadFile("testdata/abort_reasons.json")
+	require.NoError(t, err)
+	var table struct {
+		Domain  string `json:"domain"`
+		Unknown struct {
+			Category string `json:"category"`
+		} `json:"unknown"`
+		Categories []struct {
+			Category string `json:"category"`
+		} `json:"categories"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &table))
+	require.NotEmpty(t, table.Categories)
+
+	want := map[string]bool{table.Unknown.Category: true}
+	for _, c := range table.Categories {
+		require.False(t, want[c.Category], "%q is in the file twice", c.Category)
+		want[c.Category] = true
+
+		// A category in the file is one this client names, in both places it reads it from.
+		require.Equal(t, AbortReason(c.Category), knownAbortReason(c.Category))
+		require.Equal(t, AbortReason(c.Category), ParseAbortReason(c.Category+": detail"))
+	}
+	require.Equal(t, string(AbortReasonUnknown), table.Unknown.Category)
+	require.Equal(t, AbortReasonUnknown, knownAbortReason(table.Unknown.Category),
+		"the unknown value is what this client reports, never a category the server sends")
+	require.Equal(t, abortErrorInfoDomain, table.Domain)
+
+	// Every AbortReason constant declared in abort.go, read from the source so that a constant
+	// added later cannot be left out of this test.
+	file, err := parser.ParseFile(token.NewFileSet(), "abort.go", nil, 0)
+	require.NoError(t, err)
+	got := map[string]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range spec.Names {
+			if !strings.HasPrefix(name.Name, "AbortReason") || i >= len(spec.Values) {
+				continue
+			}
+			lit, ok := spec.Values[i].(*ast.BasicLit)
+			require.True(t, ok && lit.Kind == token.STRING, "%s is not a string literal", name.Name)
+			value, err := strconv.Unquote(lit.Value)
+			require.NoError(t, err)
+			require.False(t, got[value], "%q is declared twice", value)
+			got[value] = true
+		}
+		return true
+	})
+	require.Equal(t, want, got, "the AbortReason constants and testdata/abort_reasons.json differ")
 }
